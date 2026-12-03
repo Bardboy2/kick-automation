@@ -55,6 +55,11 @@ TWITCH_SECRET   = os.environ.get("TWITCH_CLIENT_SECRET", "")
 POLL_INTERVAL   = _env_int("POLL_INTERVAL", "300")
 # Anything shorter than this is a failed or expired download, not a stream.
 MIN_VOD_SECONDS = _env_int("MIN_VOD_SECONDS", "60")
+# A download can fail for transient reasons — Kick publishing a VOD before the
+# media is ready, a network blip. Giving up on the first failure loses the
+# stream permanently, so retry a few cycles before writing it off.
+MAX_DOWNLOAD_TRIES = _env_int("MAX_DOWNLOAD_TRIES", "4")
+FAIL_FILE = Path(os.environ.get("FAIL_FILE", str(BASE_DIR / "data" / "state" / "failed_vods.json")))
 
 TELEGRAM_TOKEN  = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT   = os.environ.get("TELEGRAM_CHAT_ID", "")
@@ -88,6 +93,20 @@ def load_seen() -> set:
 def save_seen(seen: set):
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     STATE_FILE.write_text(json.dumps(sorted(seen)))
+
+
+def load_fails() -> dict:
+    if FAIL_FILE.exists():
+        try:
+            return json.loads(FAIL_FILE.read_text())
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
+def save_fails(fails: dict):
+    FAIL_FILE.parent.mkdir(parents=True, exist_ok=True)
+    FAIL_FILE.write_text(json.dumps(fails, indent=2))
 
 
 def notify(text: str):
@@ -353,15 +372,29 @@ def run_once():
 
     path = download_vod(vod)
     if not path:
-        # Mark it seen anyway — a dead VOD would otherwise retry forever.
-        seen.add(key)
-        save_seen(seen)
-        notify(f"❌ Could not download <b>{vod['title'][:60]}</b> — it may be deleted or private.")
+        fails = load_fails()
+        tries = fails.get(key, 0) + 1
+        fails[key] = tries
+        save_fails(fails)
+        if tries >= MAX_DOWNLOAD_TRIES:
+            # Genuinely unavailable — stop retrying so it can't block the queue.
+            seen.add(key)
+            save_seen(seen)
+            fails.pop(key, None)
+            save_fails(fails)
+            notify(f"❌ Could not download <b>{vod['title'][:60]}</b> after "
+                   f"{tries} attempts — it may be deleted or private.")
+        else:
+            log.warning("Download failed for %s (attempt %d/%d) — will retry next cycle.",
+                        vod['id'][:8], tries, MAX_DOWNLOAD_TRIES)
         return
 
     start_pipeline(vod, path)
     seen.add(key)
     save_seen(seen)
+    fails = load_fails()
+    if fails.pop(key, None) is not None:
+        save_fails(fails)
     notify(f"✅ Downloaded ({path.stat().st_size / 1e6:.0f} MB). Finding viral moments…")
 
 
