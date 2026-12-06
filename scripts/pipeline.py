@@ -111,7 +111,8 @@ def _find_captioned_clips(vod_id: str) -> dict | None:
 
 
 def run_pipeline(vod_id: str, vod_path: str, vod_title: str = "", landscape: bool = True,
-                 watermark: bool = True, platform: str = "kick") -> dict:
+                 watermark: bool = True, platform: str = "kick",
+                 captions: bool = True) -> dict:
     import db  # local import so the module path resolves correctly
 
     start_time = datetime.now(timezone.utc)
@@ -154,21 +155,25 @@ def run_pipeline(vod_id: str, vod_path: str, vod_title: str = "", landscape: boo
             db.update_vod_status(vod_id, "no_clips")
             return {"status": "no_clips", "vod_id": vod_id}
 
-        # ── Stage 3: Word-level transcription ─────────────────────────────────
-        try:
-            transcribed = run_stage("transcribe.py", stdin_data=cuts)
-            log.info("Stage 3 done: transcription complete.")
-        except Exception as e:
-            log.warning("Transcription failed (%s) — continuing without captions.", e)
-            transcribed = cuts
+        if not captions:
+            log.info("Captions disabled — skipping transcription and caption burn.")
+            captioned = cuts
+        else:
+         # ── Stage 3: Word-level transcription ─────────────────────────────────
+         try:
+             transcribed = run_stage("transcribe.py", stdin_data=cuts)
+             log.info("Stage 3 done: transcription complete.")
+         except Exception as e:
+             log.warning("Transcription failed (%s) — continuing without captions.", e)
+             transcribed = cuts
 
-        # ── Stage 4: Burn captions → 3 video formats ─────────────────────────
-        try:
-            captioned = run_stage("burn_captions.py", stdin_data=transcribed)
-            log.info("Stage 4 done: captions burned.")
-        except Exception as e:
-            log.warning("Caption burn failed (%s) — continuing with un-captioned clips.", e)
-            captioned = transcribed
+         # ── Stage 4: Burn captions → 3 video formats ────────────────────────
+         try:
+             captioned = run_stage("burn_captions.py", stdin_data=transcribed)
+             log.info("Stage 4 done: captions burned.")
+         except Exception as e:
+             log.warning("Caption burn failed (%s) — continuing with un-captioned clips.", e)
+             captioned = transcribed
 
     # ── Stage 5: AI metadata (titles / descriptions / hashtags) ─────────────
     enriched = run_stage("generate_metadata.py", stdin_data=captioned)
@@ -225,6 +230,8 @@ def main():
     parser.add_argument("--no-watermark", action="store_true", help="Skip watermark overlay")
     parser.add_argument("--platform", default="kick", choices=["kick", "twitch"],
                         help="Source platform — selects watermark branding")
+    parser.add_argument("--no-captions", action="store_true",
+                        help="Skip transcription and caption burn (much faster)")
     args = parser.parse_args()
 
     if args.trigger_file:
@@ -243,7 +250,8 @@ def main():
     result = run_pipeline(vod_id, vod_path, vod_title,
                           landscape=getattr(args, "landscape", False),
                           watermark=not getattr(args, "no_watermark", False),
-                          platform=getattr(args, "platform", "kick"))
+                          platform=getattr(args, "platform", "kick"),
+                          captions=not getattr(args, "no_captions", False))
     print(json.dumps(result, indent=2))
 
 
