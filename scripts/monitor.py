@@ -59,6 +59,11 @@ MIN_VOD_SECONDS = _env_int("MIN_VOD_SECONDS", "60")
 # media is ready, a network blip. Giving up on the first failure loses the
 # stream permanently, so retry a few cycles before writing it off.
 MAX_DOWNLOAD_TRIES = _env_int("MAX_DOWNLOAD_TRIES", "4")
+# Pipelines get their own cgroup so video encoding is not limited by this
+# service's quota. 200% = 2 of the box's 4 cores, leaving headroom for the
+# production WhatsApp services that share this VPS.
+PIPELINE_CPU_QUOTA = os.environ.get("PIPELINE_CPU_QUOTA", "200%")
+PIPELINE_MEM_MAX   = os.environ.get("PIPELINE_MEM_MAX", "3G")
 FAIL_FILE = Path(os.environ.get("FAIL_FILE", str(BASE_DIR / "data" / "state" / "failed_vods.json")))
 
 TELEGRAM_TOKEN  = os.environ.get("TELEGRAM_BOT_TOKEN", "")
@@ -333,16 +338,39 @@ def start_pipeline(vod: dict, local_path: Path):
     # and the clips simply never arrive with nothing to explain why.
     log_path = BASE_DIR / "logs" / f"pipeline_{vod['id'][:8]}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    logfh = open(log_path, "ab")
 
-    # Detached so a monitor restart can't kill an in-flight pipeline.
-    proc = subprocess.Popen(
-        cmd, stdout=logfh, stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-    logfh.close()   # the child holds its own descriptor
-    log.info("Pipeline PID %d — output: %s", proc.pid, log_path.name)
-    return proc
+    # Run as a transient systemd unit rather than a child process. A plain
+    # fork inherits this service's cgroup, and kick-monitor is capped at
+    # CPUQuota=50% — so every ffmpeg encode was throttled to half a core and
+    # a two-clip run took 30+ minutes. A transient unit gets its own cgroup
+    # and its own quota, and survives a monitor restart.
+    unit = f"kick-pipeline-{vod['id'][:8]}"
+    wrapped = [
+        "systemd-run", "--collect", "--quiet", f"--unit={unit}",
+        "-p", f"CPUQuota={PIPELINE_CPU_QUOTA}",
+        "-p", f"MemoryMax={PIPELINE_MEM_MAX}",
+        # Stay below the production WhatsApp services in priority.
+        "-p", "Nice=10",
+        "-p", f"WorkingDirectory={BASE_DIR}",
+        "-p", f"StandardOutput=append:{log_path}",
+        "-p", "StandardError=inherit",
+        *cmd,
+    ]
+    try:
+        subprocess.run(wrapped, check=True, capture_output=True, text=True)
+        log.info("Pipeline running as %s (cpu=%s) — output: %s",
+                 unit, PIPELINE_CPU_QUOTA, log_path.name)
+        return None
+    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+        detail = getattr(exc, "stderr", "") or exc
+        log.warning("systemd-run unavailable (%s) — falling back to a child "
+                    "process, which will inherit this service's CPU cap.", detail)
+        logfh = open(log_path, "ab")
+        proc = subprocess.Popen(cmd, stdout=logfh, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+        logfh.close()
+        log.info("Pipeline PID %d — output: %s", proc.pid, log_path.name)
+        return proc
 
 
 # ─── Main ─────────────────────────────────────────────────────────────────────
