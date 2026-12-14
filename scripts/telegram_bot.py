@@ -36,9 +36,23 @@ log = logging.getLogger(__name__)
 
 BOT_TOKEN  = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID    = os.environ.get("TELEGRAM_CHAT_ID", "")
-KICK_USERNAME = os.environ.get("KICK_CHANNEL_SLUG", "owtyofficial")
+KICK_USERNAME  = os.environ.get("KICK_CHANNEL_SLUG", "owtyofficial")
+TWITCH_CHANNEL = os.environ.get("TWITCH_CHANNEL", "")
 BASE_URL   = f"https://api.telegram.org/bot{BOT_TOKEN}"
 SCRIPTS_DIR = Path(__file__).parent
+
+
+def _own_channel(channel: str) -> bool:
+    """
+    Your own clips always carry the watermark; nobody else's ever does —
+    branding another creator's stream is a legal risk. Same rule as
+    monitor.py uses for the automatic pipeline.
+    """
+    c = (channel or "").strip().lower().lstrip("@")
+    if not c:
+        return False
+    return c in {(KICK_USERNAME or "").strip().lower(),
+                 (TWITCH_CHANNEL or "").strip().lower()} - {""}
 
 # Track which clip IDs we've already sent to Telegram
 SENT_FILE = Path(__file__).parent.parent / "data" / "telegram_sent.json"
@@ -500,9 +514,13 @@ def handle_clip_command(text: str) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"custom_{int(start)}_{int(end)}.mp4"
 
+    # Always cut landscape (burn_captions makes the 9:16 versions), and pass
+    # the handle so the Kick+Twitch watermark carries your name.
     cmd = [
         sys.executable,
         str(SCRIPTS_DIR / "cut_clips.py"),
+        "--landscape",
+        "--username", KICK_USERNAME,
         "-",
     ]
     peak_data = {
@@ -611,7 +629,8 @@ def _fetch_recent_vods(channel: str, limit: int = 5) -> list[tuple[str, str]]:
         return []
 
 
-def handle_link_command(text: str, channel: str = None, vertical: bool = False, watermark: bool = False) -> None:
+def handle_link_command(text: str, channel: str = None, vertical: bool = False,
+                        watermark: bool = None) -> None:
     """
     Handle a pasted Kick URL with optional timeframe.
 
@@ -626,6 +645,9 @@ def handle_link_command(text: str, channel: str = None, vertical: bool = False, 
     parts = text.strip().split()
     url   = parts[0]
     channel = channel or os.environ.get("KICK_CHANNEL_SLUG", "owtyofficial")
+    # Decide by whose channel it is rather than defaulting everything to off.
+    if watermark is None:
+        watermark = _own_channel(channel)
 
     # Extract VOD ID from URL
     match = re.search(r'/videos?/([a-zA-Z0-9_-]+)', url)
@@ -728,7 +750,9 @@ def handle_link_command(text: str, channel: str = None, vertical: bool = False, 
             cut_cmd = [sys.executable, str(SCRIPTS_DIR / "cut_clips.py"), "-"]
             if not vertical:
                 cut_cmd.append("--landscape")
-            if not watermark:
+            if watermark:
+                cut_cmd += ["--username", channel]
+            else:
                 cut_cmd.append("--no-watermark")
             res = subprocess.run(
                 cut_cmd,
