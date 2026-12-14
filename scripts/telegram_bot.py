@@ -135,6 +135,19 @@ def _compress_if_needed(video_path: str) -> str:
     return video_path
 
 
+def _probe_duration(path: str) -> float:
+    """Seconds of video, or 0.0 if it can't be read."""
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=60,
+        )
+        return float(r.stdout.strip())
+    except (ValueError, subprocess.SubprocessError):
+        return 0.0
+
+
 def _video_meta(video_path: str) -> dict:
     """Width, height and duration — Telegram lays out the player from these."""
     try:
@@ -175,7 +188,30 @@ def _poster_frame(video_path: str) -> str | None:
     return None
 
 
+def _has_video_stream(path: str) -> bool:
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_type", "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=60,
+        )
+        return "video" in r.stdout
+    except subprocess.SubprocessError:
+        return True      # don't block a send on a probe failure
+
+
 def send_video(video_path: str, caption: str, reply_markup: dict = None) -> dict:
+    # A cut that fell outside the source produces audio with no video, which
+    # Telegram happily accepts and plays as a blank screen.
+    if not _has_video_stream(video_path):
+        log.error("%s has no video stream — not sending.", Path(video_path).name)
+        send_message(
+            "❌ That clip came out empty — no video in the cut.\n\n"
+            "Usually means the timestamps fall outside the stream. "
+            "Send <code>/vods</code> to see what's available."
+        )
+        return {"ok": False, "error": "no video stream"}
+
     video_path = _compress_if_needed(video_path)
     payload = {
         "chat_id":    CHAT_ID,
@@ -739,6 +775,27 @@ def handle_link_command(text: str, channel: str = None, vertical: bool = False,
             send_message("❌ Max clip length is 3 minutes.")
             return
 
+        # A start past the end of the video yields a file with an audio track
+        # and no video stream — which plays as a blank screen.
+        vod_len = _probe_duration(str(vod_path))
+        if vod_len:
+            def _hms(x):
+                m, sec = divmod(int(x), 60)
+                return f"{m}:{sec:02d}"
+            if start >= vod_len:
+                send_message(
+                    f"❌ <b>{start_str} is past the end of this stream.</b>\n\n"
+                    f"It's only <b>{_hms(vod_len)}</b> long, so pick a start "
+                    f"before that."
+                )
+                return
+            if end > vod_len:
+                send_message(
+                    f"⚠️ {end_str} is past the end — trimming to "
+                    f"<b>{_hms(vod_len)}</b>."
+                )
+                end = vod_len
+
         send_message(f"✂️ Cutting <code>{start_str}</code> → <code>{end_str}</code>…")
 
         peak_data = {"clips": [{
@@ -966,7 +1023,7 @@ def main():
 
                     if not text:
                         continue
-                    log.info("Incoming msg from uid=%s CHAT_ID=%s text=%r", uid, CHAT_ID, text[:80])
+                    log.info("Incoming msg from uid=%s CHAT_ID=%s text=%r", uid, CHAT_ID, text[:300])
                     if uid != CHAT_ID:
                         log.warning("Ignoring message from uid=%s (not CHAT_ID=%s)", uid, CHAT_ID)
                         continue
