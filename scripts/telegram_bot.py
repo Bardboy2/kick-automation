@@ -947,6 +947,16 @@ def main():
                         log.warning("Ignoring message from uid=%s (not CHAT_ID=%s)", uid, CHAT_ID)
                         continue
 
+                    # The clip template is shown with a "Cut custom clip:" label
+                    # above it, and copying grabs both lines — so find the
+                    # command anywhere in the message, not only at the start.
+                    cmd_text = text
+                    for _c in ("/clip", "/vods", "/help", "/start"):
+                        _i = text.find(_c)
+                        if _i != -1:
+                            cmd_text = text[_i:]
+                            break
+
                     if (text.startswith("https://kick.com") or text.startswith("http://kick.com")
                             or text.startswith("https://www.twitch.tv") or text.startswith("https://twitch.tv")):
                         pending_link    = text
@@ -957,7 +967,7 @@ def main():
                             "Reply with just the username (e.g. <code>carterefe</code>)\n"
                             "so I can label it correctly."
                         )
-                    elif pending_link and not text.startswith("/"):
+                    elif pending_link and cmd_text is text:
                         # User replied with the handle
                         handle = text.strip().lstrip("@").lower()
                         is_twitch = "twitch.tv" in pending_link
@@ -974,7 +984,7 @@ def main():
                             kwargs={"text": _link, "channel": handle},
                             daemon=True,
                         ).start()
-                    elif pending_editdesc is not None and not text.startswith("/"):
+                    elif pending_editdesc is not None and cmd_text is text:
                         # User typed a new description after clicking ✍️ Edit Description
                         import json as _json
                         cid              = pending_editdesc
@@ -993,16 +1003,16 @@ def main():
                         updated_clip = db.get_clip(cid)
                         if updated_clip:
                             send_clip(updated_clip)
-                    elif pending_caption is not None and not text.startswith("/"):
+                    elif pending_caption is not None and cmd_text is text:
                         # User typed a caption after clicking ✏️ Add Caption
                         cid             = pending_caption
                         pending_caption = None
                         handle_caption_input(cid, text)
-                    elif text.startswith("/clip"):
-                        handle_clip_command(text)
-                    elif text.startswith("/vods"):
+                    elif cmd_text.startswith("/clip"):
+                        handle_clip_command(cmd_text)
+                    elif cmd_text.startswith("/vods"):
                         handle_vods_command()
-                    elif text.startswith("/help") or text.startswith("/start"):
+                    elif cmd_text.startswith("/help") or cmd_text.startswith("/start"):
                         send_message(
                             "🤖 <b>Kick Automation Bot</b>\n\n"
                             "<b>Paste a Kick link:</b>\n"
@@ -1015,6 +1025,17 @@ def main():
                             "/clip &lt;vod_id&gt; &lt;start&gt; &lt;end&gt; — cut from a downloaded VOD\n\n"
                             "<b>Example:</b>\n"
                             "<code>https://kick.com/owtyofficial/videos/c24d278e  14:30  15:10</code>"
+                        )
+                    else:
+                        # Previously this fell through in silence, so a mistyped
+                        # command looked identical to a broken bot.
+                        send_message(
+                            "🤔 I didn't recognise that.\n\n"
+                            "<b>Cut a clip:</b>\n"
+                            "<code>/clip &lt;vod_id&gt; &lt;start&gt; &lt;end&gt;</code>\n\n"
+                            "<b>Or paste a link:</b>\n"
+                            "<code>https://kick.com/.../videos/ID  14:30  15:10</code>\n\n"
+                            "/vods to list downloaded VODs · /help for everything"
                         )
                 except Exception:
                     log.exception("Error handling update %s — continuing.",
