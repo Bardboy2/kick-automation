@@ -156,8 +156,26 @@ def fetch_kick_vods(channel: str) -> list[dict]:
             "url":      f"https://kick.com/{channel}/videos/{uuid}",
             "title":    item.get("session_title") or uuid,
             "channel":  channel,
+            # milliseconds in the API; used to detect a partial download
+            "expected_s": (item.get("duration") or 0) / 1000.0,
         })
     return vods
+
+
+def kick_is_live(channel: str) -> bool:
+    """
+    Kick publishes the VOD entry the moment a stream starts, so downloading
+    while still live captures only the few minutes recorded so far — that is
+    why long streams were arriving at ~8% of their length.
+    """
+    try:
+        r = requests.get(f"https://kick.com/api/v2/channels/{channel}",
+                         headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+        r.raise_for_status()
+        return bool(r.json().get("livestream"))
+    except (requests.RequestException, json.JSONDecodeError) as exc:
+        log.warning("Could not check live status for %s: %s", channel, exc)
+        return False
 
 
 def scrape_kick_m3u8(kick_url: str) -> str | None:
@@ -308,6 +326,15 @@ def download_vod(vod: dict) -> Path | None:
         _discard(f"only {duration:.1f}s of video (minimum {MIN_VOD_SECONDS}s)")
         return None
 
+    # Kick lists a VOD while it is still being written, so a download can end
+    # up with a fraction of the stream. Treat that as a failure so the retry
+    # logic picks it up again once the recording is complete.
+    expected = vod.get("expected_s") or 0
+    if expected and duration and duration < expected * 0.8:
+        _discard(f"got {duration:.0f}s of an expected {expected:.0f}s "
+                 f"({duration / expected * 100:.0f}%) — recording still in progress")
+        return None
+
     log.info("Downloaded VOD %s (%.0f MB, %.0fs)", vod_id,
              out_path.stat().st_size / 1e6, duration or 0)
     return out_path
@@ -395,6 +422,12 @@ def run_once():
 
     vod = new[0]   # newest only — one pipeline at a time keeps the VPS sane
     key = f"{vod['platform']}:{vod['id']}"
+
+    # Don't touch it mid-stream; the recording is still growing.
+    if vod["platform"] == "kick" and KICK_CHANNEL and kick_is_live(KICK_CHANNEL):
+        log.info("@%s is live — leaving %s until the stream ends.",
+                 KICK_CHANNEL, vod["id"][:8])
+        return
     log.info("New %s VOD: %s", vod["platform"], vod["title"][:60])
     notify(f"🆕 New {vod['platform'].title()} VOD detected:\n<b>{vod['title'][:80]}</b>\n\n⬇️ Downloading…")
 
