@@ -153,6 +153,15 @@ def build_watermark(video_width: int, video_height: int, out_path: str,
     wm.save(out_path, "PNG")
 
 
+def _has_audio(video_path: str) -> bool:
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0",
+         "-show_entries", "stream=codec_type", "-of", "csv=p=0", video_path],
+        capture_output=True, text=True,
+    )
+    return "audio" in r.stdout
+
+
 def get_video_size(video_path: str) -> tuple[int, int]:
     """Return (width, height) of the video."""
     from pathlib import Path as P
@@ -181,8 +190,12 @@ def cut_clip(
 ) -> bool:
     """
     Cut a clip from video_path between start and end seconds.
-    Crops to 9:16 (1080x1920) if vertical=True, then burns the
-    Kick+Twitch watermark into bottom-centre (unless watermark=False).
+    Crops to 9:16 (1080x1920) if vertical=True, and burns the Kick+Twitch
+    watermark into bottom-centre (unless watermark=False).
+
+    Cut, crop and overlay happen in a single FFmpeg pass. Doing it in two
+    passes meant encoding every clip twice — on a 3-minute clip that was five
+    minutes of pure duplicate work.
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
     duration = end - start
@@ -190,90 +203,59 @@ def cut_clip(
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
 
-        # Step 1: Cut + crop to 9:16
-        raw_cut = tmp_path / "raw_cut.mp4"
-
+        # Output dimensions are known up front, so the watermark can be sized
+        # before the cut rather than after it.
         if vertical:
-            vf = (
-                "crop=ih*9/16:ih:(iw-ih*9/16)/2:0,"
-                "scale=1080:1920:flags=lanczos,"
-                "setsar=1"
-            )
-            cmd = [
-                FFMPEG, "-y",
-                "-ss", str(start),
-                "-i", video_path,
-                "-t", str(duration),
-                "-vf", vf,
-                "-c:v", "libx264", "-crf", "23", "-preset", "fast",
-                *VIDEO_SAFE,
-                *AUDIO_COPY,
-                *MUX_SAFE,
-                str(raw_cut),
-            ]
+            out_w, out_h = 1080, 1920
         else:
-            cmd = [
-                FFMPEG, "-y",
-                "-ss", str(start),
-                "-i", video_path,
-                "-t", str(duration),
-                "-c:v", "libx264", "-crf", "23", "-preset", "fast",
-                *VIDEO_SAFE,
-                *AUDIO_COPY,
-                *MUX_SAFE,
-                str(raw_cut),
-            ]
+            out_w, out_h = get_video_size(video_path)
 
-        log.info("Cutting clip: %.1fs → %.1fs (%.1fs)", start, end, duration)
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0:
-            log.error("FFmpeg cut failed:\n%s", r.stderr[-2000:])
-            return False
+        crop_vf = ("crop=ih*9/16:ih:(iw-ih*9/16)/2:0,"
+                   "scale=1080:1920:flags=lanczos,"
+                   "setsar=1") if vertical else None
 
-        if not watermark:
-            # No watermark — just move the raw cut to the output path
-            shutil.copy2(str(raw_cut), str(output_path))
-        else:
-            # Step 2: Build watermark PNG sized for the clip
-            w, h = get_video_size(str(raw_cut))
+        has_audio = _has_audio(video_path)
+
+        cmd = [FFMPEG, "-y", "-ss", str(start), "-i", video_path, "-t", str(duration)]
+
+        if watermark:
             wm_path = str(tmp_path / "watermark.png")
-            build_watermark(w, h, wm_path, username=username)
+            build_watermark(out_w, out_h, wm_path, username=username)
+            wm_w, wm_h = Image.open(wm_path).size
+            x_pos = (out_w - wm_w) // 2
+            y_pos = out_h - wm_h - 20
 
-            # Step 3: Overlay watermark bottom-centre with 20px margin
-            wm_img    = Image.open(wm_path)
-            wm_w, wm_h_px = wm_img.size
-            x_pos = (w - wm_w) // 2
-            y_pos = h - wm_h_px - 20
-
-            # Check if source has audio
-            probe = subprocess.run(
-                ["ffprobe", "-v", "quiet", "-print_format", "json",
-                 "-show_streams", str(raw_cut)],
-                capture_output=True, text=True
-            )
-            has_audio = '"codec_type": "audio"' in probe.stdout
-
-            filter_str = f"[0:v][1:v]overlay={x_pos}:{y_pos}[v]"
-            overlay_cmd = [
-                FFMPEG, "-y",
-                "-i", str(raw_cut),   # input 0: clip
-                "-i", wm_path,        # input 1: watermark PNG
-                "-filter_complex", filter_str,
+            base = f"[0:v]{crop_vf}[base];" if crop_vf else ""
+            src  = "[base]" if crop_vf else "[0:v]"
+            cmd += [
+                "-i", wm_path,
+                "-filter_complex", f"{base}{src}[1:v]overlay={x_pos}:{y_pos}[v]",
                 "-map", "[v]",
             ]
             if has_audio:
-                overlay_cmd += ["-map", "0:a", *AUDIO_COPY]
-            overlay_cmd += [
-                "-c:v", "libx264", "-crf", "23", "-preset", "fast",
-                *VIDEO_SAFE, *MUX_SAFE,
-                str(output_path),
-            ]
+                cmd += ["-map", "0:a"]
+        else:
+            if crop_vf:
+                cmd += ["-vf", crop_vf]
 
-            log.info("Burning watermark → %s", output_path.name)
-            r2 = subprocess.run(overlay_cmd, capture_output=True, text=True)
-            if r2.returncode != 0 or not output_path.exists() or output_path.stat().st_size < 1000:
-                log.warning("Watermark burn failed — copying clip without watermark.")
-                shutil.copy2(str(raw_cut), str(output_path))
+        cmd += ["-c:v", "libx264", "-crf", "23", "-preset", "fast", *VIDEO_SAFE]
+        if has_audio:
+            cmd += [*AUDIO_COPY]
+        cmd += [*MUX_SAFE, str(output_path)]
+
+        log.info("Cutting %.1fs → %.1fs (%.1fs)%s",
+                 start, end, duration, " + watermark" if watermark else "")
+        r = subprocess.run(cmd, capture_output=True, text=True)
+
+        if r.returncode != 0 or not output_path.exists() or output_path.stat().st_size < 1000:
+            log.error("FFmpeg failed:\n%s", (r.stderr or "")[-2000:])
+            if not watermark:
+                return False
+            # Fall back to a plain cut so a watermark problem doesn't cost
+            # the clip entirely.
+            log.warning("Retrying without the watermark overlay.")
+            return cut_clip(video_path, start, end, output_path,
+                            vertical=vertical, watermark=False, username=username)
 
     size_mb = output_path.stat().st_size / 1e6
     log.info("Clip ready: %s (%.1f MB)", output_path.name, size_mb)
