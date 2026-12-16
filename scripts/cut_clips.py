@@ -216,7 +216,10 @@ def cut_clip(
 
         has_audio = _has_audio(video_path)
 
-        cmd = [FFMPEG, "-y", "-ss", str(start), "-i", video_path, "-t", str(duration)]
+        # -ss and -t both before -i so they bind to the video input; placing
+        # -t after a second -i makes it an input option for that input instead,
+        # which silently encodes to the end of the source.
+        cmd = [FFMPEG, "-y", "-ss", str(start), "-t", str(duration), "-i", video_path]
 
         if watermark:
             wm_path = str(tmp_path / "watermark.png")
